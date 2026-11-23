@@ -130,22 +130,23 @@ function akh_editor_desk_board_context(string $editorUsername): array
             }
         }
     }
-    usort($closed, static function (array $a, array $b): int {
+    // Keep editor lists anchored to task creation time. updated_at changes for
+    // routine syncs and message activity, which otherwise makes tasks jump on
+    // every live refresh despite no change to the task's position.
+    $stableTaskOrder = static function (array $a, array $b): int {
+        $cmp = strcmp((string) ($b['created_at'] ?? ''), (string) ($a['created_at'] ?? ''));
+        if ($cmp !== 0) {
+            return $cmp;
+        }
         $cmp = strcmp((string) ($b['updated_at'] ?? ''), (string) ($a['updated_at'] ?? ''));
         if ($cmp !== 0) {
             return $cmp;
         }
 
         return strcmp((string) ($a['id'] ?? ''), (string) ($b['id'] ?? ''));
-    });
-    usort($cancelled, static function (array $a, array $b): int {
-        $cmp = strcmp((string) ($b['updated_at'] ?? ''), (string) ($a['updated_at'] ?? ''));
-        if ($cmp !== 0) {
-            return $cmp;
-        }
-
-        return strcmp((string) ($a['id'] ?? ''), (string) ($b['id'] ?? ''));
-    });
+    };
+    usort($closed, $stableTaskOrder);
+    usort($cancelled, $stableTaskOrder);
     usort($mine, static function (array $a, array $b) use ($dashboardAlerts): int {
         $aid = akh_task_normalize_id((string) ($a['id'] ?? ''));
         $bid = akh_task_normalize_id((string) ($b['id'] ?? ''));
@@ -164,7 +165,15 @@ function akh_editor_desk_board_context(string $editorUsername): array
                 return $cmp;
             }
         }
-        $cmp = strcmp((string) ($b['updated_at'] ?? ''), (string) ($a['updated_at'] ?? ''));
+        // Keep the base ordering stable across polling. updated_at is mutable
+        // when messages/syncs arrive, so use it only as a tie-breaker for
+        // imported rows that have no creation timestamp.
+        $createdA = trim((string) ($a['created_at'] ?? ''));
+        $createdB = trim((string) ($b['created_at'] ?? ''));
+        $cmp = strcmp($createdB, $createdA);
+        if ($cmp === 0 && ($createdA === '' || $createdB === '')) {
+            $cmp = strcmp((string) ($b['updated_at'] ?? ''), (string) ($a['updated_at'] ?? ''));
+        }
         if ($cmp !== 0) {
             return $cmp;
         }

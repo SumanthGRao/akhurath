@@ -506,11 +506,12 @@
   }
 
   function listAtForRow(row) {
+    if (row.section !== 'pool' && row.created_at) return row.created_at;
     if (row.list_at) return row.list_at;
     if (row.section === 'pool') {
       return row.created_at || row.updated_at || '';
     }
-    return row.updated_at || row.created_at || '';
+    return row.created_at || row.updated_at || '';
   }
 
   function displayAtForRow(row) {
@@ -787,10 +788,6 @@
     var tb = listAtForRow(b);
     var cmp = String(tb).localeCompare(String(ta));
     if (cmp !== 0) return cmp;
-    if (a.section === 'pool' || b.section === 'pool') {
-      var ua = String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
-      if (ua !== 0) return ua;
-    }
     return String(a.id || '').localeCompare(String(b.id || ''));
   }
 
