@@ -1381,8 +1381,15 @@ function akh_wa_apply_meeting_notify_to_studio(array $waRow, string $studioId, ?
         }
 
         $prevFp = (string) ($t['whatsapp_sync_hash'] ?? '');
+        $prevUpdatedAt = (string) ($t['whatsapp_updated_at'] ?? '');
+        $nextUpdatedAt = (string) ($waRow['updated_at'] ?? '');
+
+        if ($prevFp === $fp && $prevUpdatedAt === $nextUpdatedAt) {
+            return;
+        }
+
         $list[$i]['whatsapp_sync_hash'] = $fp;
-        $list[$i]['whatsapp_updated_at'] = (string) ($waRow['updated_at'] ?? '');
+        $list[$i]['whatsapp_updated_at'] = $nextUpdatedAt;
 
         if ($prevFp === $fp || !akh_wa_row_is_meeting_request($waRow)) {
             akh_tasks_save_locked($list);
@@ -1633,18 +1640,22 @@ function akh_wa_sync_to_studio(array $waRow): ?string
             }
         }
     }
-    if (is_array($studio) && strtolower(trim((string) ($studio['status'] ?? ''))) !== $studioStatus) {
+    $expectedStudioStatus = ($editorUsername !== null && $studioStatus === 'new')
+        ? 'assigned'
+        : $studioStatus;
+    if (is_array($studio) && strtolower(trim((string) ($studio['status'] ?? ''))) !== $expectedStudioStatus) {
         $studioPrev = strtolower(trim((string) ($studio['status'] ?? 'new')));
         require_once __DIR__ . '/task-status-log.php';
         akh_task_status_log_record(
             $taskCode,
             $studioPrev,
-            $studioStatus,
+            $expectedStudioStatus,
             'whatsapp',
             'WhatsApp sync',
             'Editor board synced from WhatsApp queue.'
         );
-        $statusErr = akh_wa_sync_status_to_studio_board($taskCode, $waStatus);
+        $targetWaStatus = ($editorUsername !== null && $waStatus === 'new') ? 'assigned' : $waStatus;
+        $statusErr = akh_wa_sync_status_to_studio_board($taskCode, $targetWaStatus);
         if ($statusErr !== null) {
             return $statusErr;
         }

@@ -51,10 +51,12 @@ function akh_wa_preview_workflow_maybe_tick(): void
 
     $now = time();
     $last = akh_wa_preview_kv_get_int('last_tick_ts');
-    if (!$urgent && $last > 0 && ($now - $last) < 2) {
+    if (!$urgent && $last > 0 && ($now - $last) < 15) {
         return;
     }
-    akh_wa_preview_kv_set_int('last_tick_ts', $now);
+    if ($urgent || ($now - $last) >= 15) {
+        akh_wa_preview_kv_set_int('last_tick_ts', $now);
+    }
     akh_wa_preview_workflow_tick();
 }
 
