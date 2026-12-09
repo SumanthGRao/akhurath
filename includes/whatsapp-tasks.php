@@ -2154,3 +2154,341 @@ function akh_wa_verify_client_phone_and_task_code(string $phone, string $taskCod
     return null;
 }
 
+function akh_wa_extract_url_from_payload(?string $payload): string
+{
+    $raw = trim((string) $payload);
+    if ($raw === '') {
+        return '';
+    }
+
+    if (preg_match('#^https?://\S+$#i', $raw) === 1) {
+        return rtrim($raw, '.,);');
+    }
+
+    $decoded = json_decode($raw, true);
+    if (is_array($decoded)) {
+        $queue = [$decoded];
+        while ($queue !== []) {
+            $cur = array_shift($queue);
+            if (!is_array($cur)) {
+                continue;
+            }
+            foreach (['preview_link', 'preview_url', 'final_link', 'final_url', 'link', 'url', 'drive_link', 'file_url', 'video_url'] as $k) {
+                if (isset($cur[$k]) && is_string($cur[$k])) {
+                    $candidate = trim($cur[$k]);
+                    if (preg_match('#^https?://#i', $candidate) === 1) {
+                        return rtrim($candidate, '.,);');
+                    }
+                }
+            }
+            foreach (['drive_file_id', 'file_id'] as $k) {
+                if (isset($cur[$k]) && is_string($cur[$k]) && trim($cur[$k]) !== '') {
+                    return 'https://drive.google.com/file/d/' . rawurlencode(trim($cur[$k])) . '/view';
+                }
+            }
+            if (isset($cur['folder_id']) && is_string($cur['folder_id']) && trim($cur['folder_id']) !== '') {
+                return 'https://drive.google.com/drive/folders/' . rawurlencode(trim($cur['folder_id']));
+            }
+            foreach ($cur as $v) {
+                if (is_array($v)) {
+                    $queue[] = $v;
+                } elseif (is_string($v) && preg_match('#https?://[^\s"\'<>]+#i', $v, $m) === 1) {
+                    return rtrim($m[0], '.,);');
+                }
+            }
+        }
+    }
+
+    if (preg_match('#https?://[^\s"\'<>]+#i', $raw, $m) === 1) {
+        return rtrim($m[0], '.,);');
+    }
+
+    return '';
+}
+
+/**
+ * Fetch preview links from whatsapp_preview_messages keyed by canonical task_code.
+ *
+ * @param list<string> $taskCodes
+ * @return array<string, list<array{url: string, label: string, created_at: string}>>
+ */
+function akh_wa_preview_links_for_task_codes(array $taskCodes): array
+{
+    require_once __DIR__ . '/tasks.php';
+
+    if (!function_exists('akh_db') || !akh_db_is_pdo()) {
+        return [];
+    }
+
+    $pdo = akh_db();
+    if (!$pdo instanceof PDO) {
+        return [];
+    }
+
+    try {
+        $chk = $pdo->query("SHOW TABLES LIKE 'whatsapp_preview_messages'");
+        if ($chk === false || $chk->fetch(PDO::FETCH_NUM) === false) {
+            return [];
+        }
+    } catch (Throwable) {
+        return [];
+    }
+
+    $variantToCanonical = [];
+    foreach ($taskCodes as $rawCode) {
+        $canonical = akh_task_normalize_id((string) $rawCode);
+        if ($canonical === '') {
+            continue;
+        }
+        foreach (akh_task_id_match_variants((string) $rawCode) as $variant) {
+            $key = strtoupper(trim($variant));
+            if ($key !== '') {
+                $variantToCanonical[$key] = $canonical;
+            }
+        }
+    }
+
+    if ($variantToCanonical === []) {
+        return [];
+    }
+
+    $hasTaskId = false;
+    try {
+        $col = $pdo->query("SHOW COLUMNS FROM whatsapp_preview_messages LIKE 'task_id'");
+        $hasTaskId = $col !== false && $col->fetch(PDO::FETCH_NUM) !== false;
+    } catch (Throwable) {
+        $hasTaskId = false;
+    }
+
+    $variants = array_keys($variantToCanonical);
+    $placeholders = implode(', ', array_fill(0, count($variants), '?'));
+    $params = $variants;
+    $where = "UPPER(TRIM(COALESCE(task_code, ''))) IN ({$placeholders})";
+    $select = 'id, task_code, payload, created_at';
+    if ($hasTaskId) {
+        $select = 'id, task_code, task_id, payload, created_at';
+        $where = "({$where} OR UPPER(TRIM(COALESCE(task_id, ''))) IN ({$placeholders}))";
+        foreach ($variants as $v) {
+            $params[] = $v;
+        }
+    }
+
+    $out = [];
+    $seenUrls = [];
+    try {
+        $sql = "SELECT {$select} FROM whatsapp_preview_messages WHERE {$where} ORDER BY id DESC";
+        $st = $pdo->prepare($sql);
+        $st->execute($params);
+        while ($row = $st->fetch(PDO::FETCH_ASSOC)) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $canonical = '';
+            foreach (['task_code', 'task_id'] as $colName) {
+                $v = strtoupper(trim((string) ($row[$colName] ?? '')));
+                if ($v !== '' && isset($variantToCanonical[$v])) {
+                    $canonical = $variantToCanonical[$v];
+                    break;
+                }
+            }
+            if ($canonical === '') {
+                continue;
+            }
+            $url = akh_wa_extract_url_from_payload((string) ($row['payload'] ?? ''));
+            if ($url === '') {
+                continue;
+            }
+            if (isset($seenUrls[$canonical][$url])) {
+                continue;
+            }
+            $seenUrls[$canonical][$url] = true;
+            $out[$canonical][] = [
+                'url' => $url,
+                'label' => 'Preview link',
+                'created_at' => (string) ($row['created_at'] ?? ''),
+            ];
+        }
+    } catch (Throwable $e) {
+        error_log('akh_wa_preview_links_for_task_codes: ' . $e->getMessage());
+    }
+
+    return $out;
+}
+
+/**
+ * Fetch final deliverable links from whatsapp_final_links keyed by canonical task_code.
+ *
+ * @param list<string> $taskCodes
+ * @return array<string, list<array{url: string, label: string, created_at: string}>>
+ */
+function akh_wa_final_links_for_task_codes(array $taskCodes): array
+{
+    require_once __DIR__ . '/tasks.php';
+
+    if (!function_exists('akh_db') || !akh_db_is_pdo()) {
+        return [];
+    }
+
+    $pdo = akh_db();
+    if (!$pdo instanceof PDO) {
+        return [];
+    }
+
+    try {
+        $chk = $pdo->query("SHOW TABLES LIKE 'whatsapp_final_links'");
+        if ($chk === false || $chk->fetch(PDO::FETCH_NUM) === false) {
+            return [];
+        }
+    } catch (Throwable) {
+        return [];
+    }
+
+    $variantToCanonical = [];
+    foreach ($taskCodes as $rawCode) {
+        $canonical = akh_task_normalize_id((string) $rawCode);
+        if ($canonical === '') {
+            continue;
+        }
+        foreach (akh_task_id_match_variants((string) $rawCode) as $variant) {
+            $key = strtoupper(trim($variant));
+            if ($key !== '') {
+                $variantToCanonical[$key] = $canonical;
+            }
+        }
+    }
+
+    if ($variantToCanonical === []) {
+        return [];
+    }
+
+    $variants = array_keys($variantToCanonical);
+    $placeholders = implode(', ', array_fill(0, count($variants), '?'));
+    $out = [];
+    $seenUrls = [];
+
+    try {
+        $sql = "SELECT id, task_code, file_name, final_link, drive_file_id, folder_id, created_at
+                FROM whatsapp_final_links
+                WHERE UPPER(TRIM(COALESCE(task_code, ''))) IN ({$placeholders})
+                ORDER BY id DESC";
+        $st = $pdo->prepare($sql);
+        $st->execute($variants);
+        while ($row = $st->fetch(PDO::FETCH_ASSOC)) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $v = strtoupper(trim((string) ($row['task_code'] ?? '')));
+            $canonical = $variantToCanonical[$v] ?? '';
+            if ($canonical === '') {
+                continue;
+            }
+            $url = trim((string) ($row['final_link'] ?? ''));
+            if ($url === '' || preg_match('#^https?://#i', $url) !== 1) {
+                $driveFileId = trim((string) ($row['drive_file_id'] ?? ''));
+                $folderId = trim((string) ($row['folder_id'] ?? ''));
+                if ($driveFileId !== '') {
+                    $url = 'https://drive.google.com/file/d/' . rawurlencode($driveFileId) . '/view';
+                } elseif ($folderId !== '') {
+                    $url = 'https://drive.google.com/drive/folders/' . rawurlencode($folderId);
+                } else {
+                    $url = akh_wa_extract_url_from_payload($url);
+                }
+            }
+            if ($url === '') {
+                continue;
+            }
+            if (isset($seenUrls[$canonical][$url])) {
+                continue;
+            }
+            $seenUrls[$canonical][$url] = true;
+            $label = trim((string) ($row['file_name'] ?? ''));
+            $out[$canonical][] = [
+                'url' => $url,
+                'label' => $label !== '' ? $label : 'Final deliverable',
+                'created_at' => (string) ($row['created_at'] ?? ''),
+            ];
+        }
+    } catch (Throwable $e) {
+        error_log('akh_wa_final_links_for_task_codes: ' . $e->getMessage());
+    }
+
+    return $out;
+}
+
+/**
+ * Attach preview_links (from whatsapp_preview_messages) and final_links (from whatsapp_final_links)
+ * onto whatsapp_tasks rows for client display.
+ *
+ * @param list<array<string, mixed>> $rows
+ * @return list<array<string, mixed>>
+ */
+function akh_wa_attach_task_links(array $rows): array
+{
+    require_once __DIR__ . '/tasks.php';
+
+    if ($rows === []) {
+        return [];
+    }
+
+    $codes = [];
+    foreach ($rows as $row) {
+        $c = trim((string) ($row['task_code'] ?? ''));
+        if ($c !== '') {
+            $codes[] = $c;
+        }
+    }
+
+    $previewsByCode = akh_wa_preview_links_for_task_codes($codes);
+    $finalsByCode = akh_wa_final_links_for_task_codes($codes);
+
+    foreach ($rows as $i => $row) {
+        $canonical = akh_task_normalize_id((string) ($row['task_code'] ?? ''));
+        $previewList = $canonical !== '' ? ($previewsByCode[$canonical] ?? []) : [];
+        $finalList = $canonical !== '' ? ($finalsByCode[$canonical] ?? []) : [];
+
+        $inlinePreview = trim((string) ($row['preview_link'] ?? ''));
+        if ($inlinePreview !== '' && preg_match('#^https?://#i', $inlinePreview) === 1) {
+            $exists = false;
+            foreach ($previewList as $item) {
+                if ($item['url'] === $inlinePreview) {
+                    $exists = true;
+                    break;
+                }
+            }
+            if (!$exists) {
+                array_unshift($previewList, [
+                    'url' => $inlinePreview,
+                    'label' => 'Preview link',
+                    'created_at' => (string) ($row['updated_at'] ?? ''),
+                ]);
+            }
+        }
+
+        $inlineFinal = trim((string) ($row['final_link'] ?? ''));
+        if ($inlineFinal !== '' && preg_match('#^https?://#i', $inlineFinal) === 1) {
+            $exists = false;
+            foreach ($finalList as $item) {
+                if ($item['url'] === $inlineFinal) {
+                    $exists = true;
+                    break;
+                }
+            }
+            if (!$exists) {
+                array_unshift($finalList, [
+                    'url' => $inlineFinal,
+                    'label' => 'Final deliverable',
+                    'created_at' => (string) ($row['updated_at'] ?? ''),
+                ]);
+            }
+        }
+
+        $rows[$i]['preview_links'] = $previewList;
+        $rows[$i]['preview_link'] = $previewList[0]['url'] ?? $inlinePreview;
+        $rows[$i]['final_links'] = $finalList;
+        $rows[$i]['final_link'] = $finalList[0]['url'] ?? $inlineFinal;
+    }
+
+    return $rows;
+}
+
+

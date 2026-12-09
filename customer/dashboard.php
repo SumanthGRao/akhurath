@@ -184,6 +184,7 @@ if ($clientPhone !== null) {
 } elseif ($clientUserId !== null && $clientUserId > 0) {
     $waTasks = akh_wa_tasks_for_customer_id($clientUserId);
 }
+$waTasks = akh_wa_attach_task_links($waTasks);
 $openTicketId = trim((string) ($_GET['ticket'] ?? ''));
 $clientBellCount = akh_task_client_unread_editor_count($user);
 $clientBoardSig = akh_task_poll_signature_client($user);
@@ -274,6 +275,8 @@ require_once AKH_ROOT . '/includes/header.php';
               $wtStatusSlug = preg_replace('/[^a-z_]/', '', $wtStatus);
               $wtPreview = trim((string) ($wt['preview_link'] ?? ''));
               $wtFinal = trim((string) ($wt['final_link'] ?? ''));
+              $wtPreviewLinks = is_array($wt['preview_links'] ?? null) ? $wt['preview_links'] : [];
+              $wtFinalLinks = is_array($wt['final_links'] ?? null) ? $wt['final_links'] : [];
               $wtDrive = trim((string) ($wt['drive_link'] ?? ''));
               $wtRef = trim((string) ($wt['reference_link'] ?? ''));
               $wtDelivery = trim((string) ($wt['delivery_type'] ?? ''));
@@ -306,22 +309,39 @@ require_once AKH_ROOT . '/includes/header.php';
                     </dl>
                     <div class="ticket__block">
                       <h3 class="ticket__block-title">Links</h3>
-                      <p class="ticket__line">
-                        <strong>Preview link:</strong>
-                        <?php if ($wtPreview !== '' && preg_match('#^https?://#i', $wtPreview)): ?>
-                          <a class="text-link" href="<?php echo h($wtPreview); ?>" target="_blank" rel="noopener noreferrer"><?php echo h($wtPreview); ?></a>
-                        <?php else: ?>
-                          <span class="portal-muted"><?php echo $wtPreview !== '' ? h($wtPreview) : 'Not available yet'; ?></span>
-                        <?php endif; ?>
-                      </p>
-                      <p class="ticket__line">
-                        <strong>Final link:</strong>
-                        <?php if ($wtFinal !== '' && preg_match('#^https?://#i', $wtFinal)): ?>
-                          <a class="text-link" href="<?php echo h($wtFinal); ?>" target="_blank" rel="noopener noreferrer"><?php echo h($wtFinal); ?></a>
-                        <?php else: ?>
-                          <span class="portal-muted"><?php echo $wtFinal !== '' ? h($wtFinal) : 'Not available yet'; ?></span>
-                        <?php endif; ?>
-                      </p>
+                      <?php if ($wtPreviewLinks !== []): ?>
+                        <p class="ticket__line">
+                          <strong>Preview link<?php echo count($wtPreviewLinks) > 1 ? 's' : ''; ?>:</strong>
+                          <?php foreach ($wtPreviewLinks as $pIdx => $pItem): ?>
+                            <?php if ($pIdx > 0): ?> · <?php endif; ?>
+                            <a class="text-link" href="<?php echo h((string) $pItem['url']); ?>" target="_blank" rel="noopener noreferrer"><?php echo h(count($wtPreviewLinks) > 1 ? ('Preview ' . ($pIdx + 1)) : (string) $pItem['url']); ?></a>
+                          <?php endforeach; ?>
+                        </p>
+                      <?php else: ?>
+                        <p class="ticket__line">
+                          <strong>Preview link:</strong>
+                          <span class="portal-muted">Not available yet</span>
+                        </p>
+                      <?php endif; ?>
+                      <?php if ($wtFinalLinks !== []): ?>
+                        <div class="ticket__line">
+                          <strong>Final link<?php echo count($wtFinalLinks) > 1 ? 's' : ''; ?>:</strong>
+                          <?php if (count($wtFinalLinks) === 1): ?>
+                            <a class="text-link" href="<?php echo h((string) $wtFinalLinks[0]['url']); ?>" target="_blank" rel="noopener noreferrer"><?php echo h((string) ($wtFinalLinks[0]['label'] !== 'Final deliverable' ? $wtFinalLinks[0]['label'] : $wtFinalLinks[0]['url'])); ?></a>
+                          <?php else: ?>
+                            <ul class="portal-muted" style="margin:0.35rem 0 0;padding-left:1.1rem;line-height:1.55">
+                              <?php foreach ($wtFinalLinks as $fIdx => $fItem): ?>
+                                <li><a class="text-link" href="<?php echo h((string) $fItem['url']); ?>" target="_blank" rel="noopener noreferrer"><?php echo h((string) ($fItem['label'] !== 'Final deliverable' ? $fItem['label'] : ('Final deliverable ' . ($fIdx + 1)))); ?></a></li>
+                              <?php endforeach; ?>
+                            </ul>
+                          <?php endif; ?>
+                        </div>
+                      <?php else: ?>
+                        <p class="ticket__line">
+                          <strong>Final link:</strong>
+                          <span class="portal-muted">Not available yet</span>
+                        </p>
+                      <?php endif; ?>
                       <?php if ($wtDrive !== ''): ?>
                         <p class="ticket__line">
                           <strong>Footage / Drive:</strong>
