@@ -1816,3 +1816,341 @@ function akh_wa_task_row_for_json(array $row, array $editors): array
         'last_progress_label' => $lastProgressAt !== '' ? akh_format_relative_time_site($lastProgressAt) : '',
     ];
 }
+
+/**
+ * Normalize a phone number to digits, plus extract the 10-digit Indian core when applicable.
+ *
+ * @return array{digits: string, core10: string}
+ */
+function akh_wa_normalize_phone_parts(string $phone): array
+{
+    $digits = preg_replace('/\D+/', '', trim($phone)) ?? '';
+    $core10 = '';
+    if (strlen($digits) === 10) {
+        $core10 = $digits;
+    } elseif (strlen($digits) === 12 && str_starts_with($digits, '91')) {
+        $core10 = substr($digits, 2);
+    } elseif (strlen($digits) === 11 && str_starts_with($digits, '0')) {
+        $core10 = substr($digits, 1);
+    } elseif (strlen($digits) > 10) {
+        $core10 = substr($digits, -10);
+    }
+
+    return [
+        'digits' => $digits,
+        'core10' => $core10,
+    ];
+}
+
+/**
+ * Build candidate phone strings for matching whatsapp_tasks.phone.
+ *
+ * @return list<string>
+ */
+function akh_wa_phone_match_variants(string $phone): array
+{
+    $raw = trim($phone);
+    $parts = akh_wa_normalize_phone_parts($raw);
+    $digits = $parts['digits'];
+    $core10 = $parts['core10'];
+
+    $out = [];
+    $add = static function (string $v) use (&$out): void {
+        $v = trim($v);
+        if ($v !== '' && !in_array($v, $out, true)) {
+            $out[] = $v;
+        }
+    };
+
+    $add($raw);
+    $add($digits);
+    if ($digits !== '') {
+        $add('+' . $digits);
+    }
+    if ($core10 !== '') {
+        $add($core10);
+        $add('0' . $core10);
+        $add('91' . $core10);
+        $add('+91' . $core10);
+    }
+
+    return $out;
+}
+
+/**
+ * Look up a registered WhatsApp client by phone number from whatsapp_tasks (or whatsapp_contacts).
+ *
+ * @return array{phone: string, customer_name: string, customer_id: ?int, task_count: int}|null
+ */
+function akh_wa_find_registered_client_by_phone(string $phone): ?array
+{
+    $variants = akh_wa_phone_match_variants($phone);
+    $parts = akh_wa_normalize_phone_parts($phone);
+    if ($variants === [] || strlen($parts['digits']) < 7) {
+        return null;
+    }
+
+    if (function_exists('akh_dashboard_data_bridge_reads') && akh_dashboard_data_bridge_reads()) {
+        $matched = [];
+        foreach (akh_dashboard_data_whatsapp_tasks() as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $rowParts = akh_wa_normalize_phone_parts((string) ($row['phone'] ?? ''));
+            if (
+                ($parts['core10'] !== '' && $rowParts['core10'] === $parts['core10'])
+                || ($parts['digits'] !== '' && $rowParts['digits'] === $parts['digits'])
+            ) {
+                $matched[] = $row;
+            }
+        }
+        if ($matched === []) {
+            return null;
+        }
+        $first = $matched[0];
+
+        return [
+            'phone' => trim((string) ($first['phone'] ?? $phone)),
+            'customer_name' => trim((string) ($first['customer_name'] ?? '')),
+            'customer_id' => isset($first['customer_id']) && $first['customer_id'] !== null ? (int) $first['customer_id'] : null,
+            'task_count' => count($matched),
+        ];
+    }
+
+    if (!akh_wa_tasks_mysql_table_exists() || !akh_db_is_pdo()) {
+        return null;
+    }
+
+    $placeholders = implode(', ', array_fill(0, count($variants), '?'));
+    $where = "TRIM(COALESCE(phone, '')) IN ({$placeholders})";
+    $params = $variants;
+
+    if ($parts['core10'] !== '') {
+        $where = "({$where} OR RIGHT(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(phone, ''), '+', ''), ' ', ''), '-', ''), '(', ''), ')', ''), 10) = ?)";
+        $params[] = $parts['core10'];
+    }
+
+    try {
+        $sql = "SELECT phone, customer_name, customer_id, COUNT(*) AS task_count
+                FROM whatsapp_tasks
+                WHERE {$where}
+                GROUP BY phone, customer_name, customer_id
+                ORDER BY MAX(updated_at) DESC, MAX(id) DESC
+                LIMIT 1";
+        $st = akh_db()->prepare($sql);
+        $st->execute($params);
+        $row = $st->fetch(PDO::FETCH_ASSOC);
+        if (is_array($row)) {
+            return [
+                'phone' => trim((string) ($row['phone'] ?? $phone)),
+                'customer_name' => trim((string) ($row['customer_name'] ?? '')),
+                'customer_id' => isset($row['customer_id']) && $row['customer_id'] !== null ? (int) $row['customer_id'] : null,
+                'task_count' => (int) ($row['task_count'] ?? 1),
+            ];
+        }
+    } catch (Throwable $e) {
+        error_log('akh_wa_find_registered_client_by_phone: ' . $e->getMessage());
+    }
+
+    return null;
+}
+
+/**
+ * Fetch all whatsapp_tasks rows for a client by their registered phone number (and optional customer_id).
+ *
+ * @return list<array<string, mixed>>
+ */
+function akh_wa_tasks_for_client_phone(string $phone, ?int $customerId = null): array
+{
+    $variants = akh_wa_phone_match_variants($phone);
+    $parts = akh_wa_normalize_phone_parts($phone);
+
+    if (function_exists('akh_dashboard_data_bridge_reads') && akh_dashboard_data_bridge_reads()) {
+        $out = [];
+        foreach (akh_dashboard_data_whatsapp_tasks() as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $rowParts = akh_wa_normalize_phone_parts((string) ($row['phone'] ?? ''));
+            $phoneMatch = ($parts['core10'] !== '' && $rowParts['core10'] === $parts['core10'])
+                || ($parts['digits'] !== '' && $rowParts['digits'] === $parts['digits']);
+            $cidMatch = $customerId !== null && $customerId > 0 && (int) ($row['customer_id'] ?? 0) === $customerId;
+            if ($phoneMatch || $cidMatch) {
+                $out[] = $row;
+            }
+        }
+        usort($out, static function (array $a, array $b): int {
+            $cmp = strcmp((string) ($b['updated_at'] ?? ''), (string) ($a['updated_at'] ?? ''));
+
+            return $cmp !== 0 ? $cmp : ((int) ($b['id'] ?? 0)) <=> ((int) ($a['id'] ?? 0));
+        });
+
+        return $out;
+    }
+
+    if (!akh_wa_tasks_mysql_table_exists() || !akh_db_is_pdo()) {
+        return [];
+    }
+
+    $clauses = [];
+    $params = [];
+
+    if ($variants !== []) {
+        $placeholders = implode(', ', array_fill(0, count($variants), '?'));
+        $phoneClause = "TRIM(COALESCE(phone, '')) IN ({$placeholders})";
+        foreach ($variants as $v) {
+            $params[] = $v;
+        }
+        if ($parts['core10'] !== '') {
+            $phoneClause = "({$phoneClause} OR RIGHT(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(phone, ''), '+', ''), ' ', ''), '-', ''), '(', ''), ')', ''), 10) = ?)";
+            $params[] = $parts['core10'];
+        }
+        $clauses[] = $phoneClause;
+    }
+
+    if ($customerId !== null && $customerId > 0) {
+        $clauses[] = 'customer_id = ?';
+        $params[] = $customerId;
+    }
+
+    if ($clauses === []) {
+        return [];
+    }
+
+    try {
+        $sql = 'SELECT * FROM whatsapp_tasks WHERE (' . implode(' OR ', $clauses) . ') ORDER BY updated_at DESC, id DESC';
+        $st = akh_db()->prepare($sql);
+        $st->execute($params);
+        $rows = $st->fetchAll(PDO::FETCH_ASSOC);
+
+        return is_array($rows) ? $rows : [];
+    } catch (Throwable $e) {
+        error_log('akh_wa_tasks_for_client_phone: ' . $e->getMessage());
+
+        return [];
+    }
+}
+
+/**
+ * Fetch all whatsapp_tasks rows linked to a users.id (customer_id).
+ *
+ * @return list<array<string, mixed>>
+ */
+function akh_wa_tasks_for_customer_id(int $customerId): array
+{
+    if ($customerId <= 0) {
+        return [];
+    }
+
+    if (function_exists('akh_dashboard_data_bridge_reads') && akh_dashboard_data_bridge_reads()) {
+        $out = [];
+        foreach (akh_dashboard_data_whatsapp_tasks() as $row) {
+            if (is_array($row) && (int) ($row['customer_id'] ?? 0) === $customerId) {
+                $out[] = $row;
+            }
+        }
+
+        return $out;
+    }
+
+    if (!akh_wa_tasks_mysql_table_exists() || !akh_db_is_pdo()) {
+        return [];
+    }
+
+    try {
+        $st = akh_db()->prepare('SELECT * FROM whatsapp_tasks WHERE customer_id = ? ORDER BY updated_at DESC, id DESC');
+        $st->execute([$customerId]);
+        $rows = $st->fetchAll(PDO::FETCH_ASSOC);
+
+        return is_array($rows) ? $rows : [];
+    } catch (Throwable $e) {
+        error_log('akh_wa_tasks_for_customer_id: ' . $e->getMessage());
+
+        return [];
+    }
+}
+
+/**
+ * Verify a client's registered WhatsApp phone number against any task_code belonging to them.
+ *
+ * @return array{phone: string, customer_name: string, customer_id: ?int, task_code: string}|null
+ */
+function akh_wa_verify_client_phone_and_task_code(string $phone, string $taskCode): ?array
+{
+    require_once __DIR__ . '/tasks.php';
+
+    $variants = akh_wa_phone_match_variants($phone);
+    $parts = akh_wa_normalize_phone_parts($phone);
+    $taskVariants = array_values(array_unique(array_filter(array_map(
+        static fn (string $v): string => strtoupper(trim($v)),
+        akh_task_id_match_variants($taskCode)
+    ), static fn (string $v): bool => $v !== '')));
+
+    if ($variants === [] || strlen($parts['digits']) < 7 || $taskVariants === []) {
+        return null;
+    }
+
+    if (function_exists('akh_dashboard_data_bridge_reads') && akh_dashboard_data_bridge_reads()) {
+        foreach (akh_dashboard_data_whatsapp_tasks() as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $rowParts = akh_wa_normalize_phone_parts((string) ($row['phone'] ?? ''));
+            $phoneMatch = ($parts['core10'] !== '' && $rowParts['core10'] === $parts['core10'])
+                || ($parts['digits'] !== '' && $rowParts['digits'] === $parts['digits']);
+            if ($phoneMatch && akh_task_ids_match((string) ($row['task_code'] ?? ''), $taskCode)) {
+                return [
+                    'phone' => trim((string) ($row['phone'] ?? $phone)),
+                    'customer_name' => trim((string) ($row['customer_name'] ?? '')),
+                    'customer_id' => isset($row['customer_id']) && $row['customer_id'] !== null ? (int) $row['customer_id'] : null,
+                    'task_code' => trim((string) ($row['task_code'] ?? $taskCode)),
+                ];
+            }
+        }
+
+        return null;
+    }
+
+    if (!akh_wa_tasks_mysql_table_exists() || !akh_db_is_pdo()) {
+        return null;
+    }
+
+    $phonePlaceholders = implode(', ', array_fill(0, count($variants), '?'));
+    $phoneWhere = "TRIM(COALESCE(phone, '')) IN ({$phonePlaceholders})";
+    $params = $variants;
+
+    if ($parts['core10'] !== '') {
+        $phoneWhere = "({$phoneWhere} OR RIGHT(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(phone, ''), '+', ''), ' ', ''), '-', ''), '(', ''), ')', ''), 10) = ?)";
+        $params[] = $parts['core10'];
+    }
+
+    $taskPlaceholders = implode(', ', array_fill(0, count($taskVariants), '?'));
+    $taskWhere = "UPPER(TRIM(COALESCE(task_code, ''))) IN ({$taskPlaceholders})";
+    foreach ($taskVariants as $tv) {
+        $params[] = $tv;
+    }
+
+    try {
+        $sql = "SELECT phone, customer_name, customer_id, task_code
+                FROM whatsapp_tasks
+                WHERE {$phoneWhere} AND {$taskWhere}
+                ORDER BY updated_at DESC, id DESC
+                LIMIT 1";
+        $st = akh_db()->prepare($sql);
+        $st->execute($params);
+        $row = $st->fetch(PDO::FETCH_ASSOC);
+        if (is_array($row)) {
+            return [
+                'phone' => trim((string) ($row['phone'] ?? $phone)),
+                'customer_name' => trim((string) ($row['customer_name'] ?? '')),
+                'customer_id' => isset($row['customer_id']) && $row['customer_id'] !== null ? (int) $row['customer_id'] : null,
+                'task_code' => trim((string) ($row['task_code'] ?? $taskCode)),
+            ];
+        }
+    } catch (Throwable $e) {
+        error_log('akh_wa_verify_client_phone_and_task_code: ' . $e->getMessage());
+    }
+
+    return null;
+}
+

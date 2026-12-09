@@ -5,6 +5,7 @@ declare(strict_types=1);
 require_once dirname(__DIR__) . '/includes/bootstrap.php';
 require_once AKH_ROOT . '/includes/auth.php';
 require_once AKH_ROOT . '/includes/tasks.php';
+require_once AKH_ROOT . '/includes/whatsapp-tasks.php';
 require_once AKH_ROOT . '/includes/task-thread-panel.php';
 require_once AKH_ROOT . '/includes/csrf.php';
 
@@ -15,6 +16,9 @@ $metaDescription = 'Submit a project task and track status.';
 $bodyClass = 'page-portal page-portal--board';
 
 $user = (string) akh_customer_current();
+$clientDisplayName = akh_customer_display_name();
+$clientPhone = akh_customer_phone();
+$clientUserId = akh_customer_user_id();
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && trim((string) ($_POST['ajax_action'] ?? '')) !== '') {
     header('Content-Type: application/json; charset=utf-8');
@@ -174,6 +178,12 @@ $tasks = akh_tasks_for_client($user);
 $displayTasks = array_values(array_filter($tasks, static function (array $t): bool {
     return !akh_task_is_bundle_child($t);
 }));
+$waTasks = [];
+if ($clientPhone !== null) {
+    $waTasks = akh_wa_tasks_for_client_phone($clientPhone, $clientUserId);
+} elseif ($clientUserId !== null && $clientUserId > 0) {
+    $waTasks = akh_wa_tasks_for_customer_id($clientUserId);
+}
 $openTicketId = trim((string) ($_GET['ticket'] ?? ''));
 $clientBellCount = akh_task_client_unread_editor_count($user);
 $clientBoardSig = akh_task_poll_signature_client($user);
@@ -212,7 +222,7 @@ require_once AKH_ROOT . '/includes/header.php';
     <div class="portal-card portal-card--tasks portal-card--ticketboard">
       <header class="desk-head desk-head--client">
         <div>
-          <h1 class="portal-title">Welcome, <?php echo h($user); ?></h1>
+          <h1 class="portal-title">Welcome, <?php echo h($clientDisplayName !== '' ? $clientDisplayName : $user); ?></h1>
           <p class="portal-lead">Submit footage with a <strong>Google Drive</strong> link, request <strong>NAS / Nextcloud</strong> space, or choose <strong>courier / hard drive</strong> if your partner will ship media to us. NAS opens our drive portal in a <strong>new tab</strong> after you submit. Track every task below.</p>
         </div>
         <div class="desk-bell-wrap">
@@ -249,10 +259,111 @@ require_once AKH_ROOT . '/includes/header.php';
 
       <section class="portal-section" aria-labelledby="your-tasks-heading" id="client-desk-updates">
         <h2 id="your-tasks-heading" class="portal-section__title">Your tasks</h2>
-        <p class="portal-muted" style="margin-top:-0.5rem">Each row shows the <strong>task ID</strong> and a short <strong>headline</strong>. Open a task to see full notes, links, editor deliverables, and feedback. <strong>Multi-part jobs</strong> list each deliverable below the summary so you can track every editor.</p>
-        <?php if ($displayTasks === []): ?>
+        <p class="portal-muted" style="margin-top:-0.5rem">Track your project status, preview links, and final deliverables below.</p>
+        <?php if ($waTasks !== []): ?>
+          <div class="ticket-board" style="margin-bottom:1.25rem">
+            <?php foreach ($waTasks as $wt): ?>
+              <?php
+              $wtCode = trim((string) ($wt['task_code'] ?? ''));
+              $wtProject = trim((string) ($wt['project_name'] ?? ''));
+              if ($wtProject === '') {
+                  $wtProject = trim((string) ($wt['customer_name'] ?? ''));
+              }
+              $wtType = trim((string) ($wt['task_type'] ?? ''));
+              $wtStatus = strtolower(trim((string) ($wt['status'] ?? 'new')));
+              $wtStatusSlug = preg_replace('/[^a-z_]/', '', $wtStatus);
+              $wtPreview = trim((string) ($wt['preview_link'] ?? ''));
+              $wtFinal = trim((string) ($wt['final_link'] ?? ''));
+              $wtDrive = trim((string) ($wt['drive_link'] ?? ''));
+              $wtRef = trim((string) ($wt['reference_link'] ?? ''));
+              $wtDelivery = trim((string) ($wt['delivery_type'] ?? ''));
+              $wtInstructions = trim((string) ($wt['instructions'] ?? ''));
+              $wtComments = trim((string) ($wt['comments'] ?? ''));
+              $wtUpdated = akh_wa_task_format_datetime_ist((string) ($wt['updated_at'] ?? ''));
+              $wtOpen = $openTicketId !== '' && $openTicketId === $wtCode;
+              ?>
+              <details class="ticket ticket--st-<?php echo h($wtStatusSlug); ?>" id="wa-ticket-<?php echo h($wtCode); ?>"<?php echo $wtOpen ? ' open' : ''; ?>>
+                <summary class="ticket__summary ticket__summary--bar">
+                  <span class="ticket__id" title="Task ID"><?php echo h($wtCode !== '' ? $wtCode : '—'); ?></span>
+                  <span class="ticket__headline"><?php echo h($wtProject !== '' ? $wtProject : '—'); ?><?php echo $wtType !== '' ? ' · ' . h($wtType) : ''; ?></span>
+                  <span class="ticket__meta">
+                    <span class="task-badge task-badge--<?php echo h($wtStatusSlug); ?>"><?php echo h(akh_wa_task_status_label($wtStatus)); ?></span>
+                    <?php if ($wtPreview !== '' && preg_match('#^https?://#i', $wtPreview)): ?>
+                      <a class="btn btn--ghost btn--sm ticket__summary-action" href="<?php echo h($wtPreview); ?>" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation();">Preview link</a>
+                    <?php endif; ?>
+                    <?php if ($wtFinal !== '' && preg_match('#^https?://#i', $wtFinal)): ?>
+                      <a class="btn btn--primary btn--sm ticket__summary-action" href="<?php echo h($wtFinal); ?>" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation();">Final link</a>
+                    <?php endif; ?>
+                  </span>
+                </summary>
+                <div class="ticket__body">
+                  <div class="ticket__main">
+                    <dl class="ticket__dl">
+                      <div><dt>Status</dt><dd><?php echo h(akh_wa_task_status_label($wtStatus)); ?></dd></div>
+                      <div><dt>Type</dt><dd><?php echo h($wtType !== '' ? $wtType : '—'); ?></dd></div>
+                      <div><dt>Updated</dt><dd><?php echo h($wtUpdated !== '' ? $wtUpdated : '—'); ?></dd></div>
+                      <div><dt>Delivery</dt><dd><?php echo h($wtDelivery !== '' ? $wtDelivery : '—'); ?></dd></div>
+                    </dl>
+                    <div class="ticket__block">
+                      <h3 class="ticket__block-title">Links</h3>
+                      <p class="ticket__line">
+                        <strong>Preview link:</strong>
+                        <?php if ($wtPreview !== '' && preg_match('#^https?://#i', $wtPreview)): ?>
+                          <a class="text-link" href="<?php echo h($wtPreview); ?>" target="_blank" rel="noopener noreferrer"><?php echo h($wtPreview); ?></a>
+                        <?php else: ?>
+                          <span class="portal-muted"><?php echo $wtPreview !== '' ? h($wtPreview) : 'Not available yet'; ?></span>
+                        <?php endif; ?>
+                      </p>
+                      <p class="ticket__line">
+                        <strong>Final link:</strong>
+                        <?php if ($wtFinal !== '' && preg_match('#^https?://#i', $wtFinal)): ?>
+                          <a class="text-link" href="<?php echo h($wtFinal); ?>" target="_blank" rel="noopener noreferrer"><?php echo h($wtFinal); ?></a>
+                        <?php else: ?>
+                          <span class="portal-muted"><?php echo $wtFinal !== '' ? h($wtFinal) : 'Not available yet'; ?></span>
+                        <?php endif; ?>
+                      </p>
+                      <?php if ($wtDrive !== ''): ?>
+                        <p class="ticket__line">
+                          <strong>Footage / Drive:</strong>
+                          <?php if (preg_match('#^https?://#i', $wtDrive)): ?>
+                            <a class="text-link" href="<?php echo h($wtDrive); ?>" target="_blank" rel="noopener noreferrer">Open footage link</a>
+                          <?php else: ?>
+                            <span class="portal-muted"><?php echo h($wtDrive); ?></span>
+                          <?php endif; ?>
+                        </p>
+                      <?php endif; ?>
+                      <?php if ($wtRef !== ''): ?>
+                        <p class="ticket__line">
+                          <strong>Reference:</strong>
+                          <?php if (preg_match('#^https?://#i', $wtRef)): ?>
+                            <a class="text-link" href="<?php echo h($wtRef); ?>" target="_blank" rel="noopener noreferrer">Open reference link</a>
+                          <?php else: ?>
+                            <span class="portal-muted"><?php echo h($wtRef); ?></span>
+                          <?php endif; ?>
+                        </p>
+                      <?php endif; ?>
+                    </div>
+                    <?php if ($wtInstructions !== ''): ?>
+                      <div class="ticket__block">
+                        <h3 class="ticket__block-title">Instructions</h3>
+                        <div class="ticket__prose"><?php echo nl2br(h($wtInstructions)); ?></div>
+                      </div>
+                    <?php endif; ?>
+                    <?php if ($wtComments !== ''): ?>
+                      <div class="ticket__block">
+                        <h3 class="ticket__block-title">Comments</h3>
+                        <div class="ticket__prose"><?php echo nl2br(h($wtComments)); ?></div>
+                      </div>
+                    <?php endif; ?>
+                  </div>
+                </div>
+              </details>
+            <?php endforeach; ?>
+          </div>
+        <?php endif; ?>
+        <?php if ($displayTasks === [] && $waTasks === []): ?>
           <p class="portal-muted">No tasks yet — use the form below to create your first one.</p>
-        <?php else: ?>
+        <?php elseif ($displayTasks !== []): ?>
           <div class="ticket-board">
                 <?php foreach ($displayTasks as $t): ?>
                   <?php

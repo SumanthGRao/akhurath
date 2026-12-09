@@ -281,11 +281,71 @@ function akh_customer_current(): ?string
     return is_string($u) && $u !== '' ? $u : null;
 }
 
+function akh_customer_phone(): ?string
+{
+    $p = $_SESSION['akh_customer_phone'] ?? null;
+
+    return is_string($p) && trim($p) !== '' ? trim($p) : null;
+}
+
+function akh_customer_user_id(): ?int
+{
+    $id = $_SESSION['akh_customer_id'] ?? null;
+
+    return is_int($id) && $id > 0 ? $id : null;
+}
+
+function akh_customer_display_name(): string
+{
+    $name = $_SESSION['akh_customer_name'] ?? null;
+    if (is_string($name) && trim($name) !== '') {
+        return trim($name);
+    }
+
+    return (string) (akh_customer_current() ?? '');
+}
+
+function akh_customer_login_by_phone(string $phone, string $customerName = '', ?int $customerId = null): void
+{
+    $phone = trim($phone);
+    $digits = preg_replace('/\D+/', '', $phone) ?? '';
+    $core = strlen($digits) > 10 ? substr($digits, -10) : $digits;
+
+    $username = '';
+    if ($customerId !== null && $customerId > 0 && akh_customer_storage_is_database()) {
+        try {
+            $st = akh_db()->prepare("SELECT username FROM users WHERE id = ? AND role = 'customer' LIMIT 1");
+            $st->execute([$customerId]);
+            $u = $st->fetchColumn();
+            if (is_string($u) && trim($u) !== '') {
+                $username = strtolower(trim($u));
+            }
+        } catch (Throwable) {
+            // fallback below
+        }
+    }
+
+    if ($username === '') {
+        $username = 'wa_' . ($core !== '' ? $core : bin2hex(random_bytes(4)));
+    }
+
+    session_regenerate_id(true);
+    $_SESSION['akh_customer'] = $username;
+    $_SESSION['akh_customer_phone'] = $phone;
+    $_SESSION['akh_customer_name'] = trim($customerName) !== '' ? trim($customerName) : $phone;
+    if ($customerId !== null && $customerId > 0) {
+        $_SESSION['akh_customer_id'] = $customerId;
+    } else {
+        unset($_SESSION['akh_customer_id']);
+    }
+}
+
 function akh_customer_login(string $username, string $password): bool
 {
     if (AKH_DEV_TEST_LOGIN && $username === 'test' && $password === 'test') {
         session_regenerate_id(true);
         $_SESSION['akh_customer'] = 'test';
+        unset($_SESSION['akh_customer_phone'], $_SESSION['akh_customer_name'], $_SESSION['akh_customer_id']);
 
         return true;
     }
@@ -296,7 +356,7 @@ function akh_customer_login(string $username, string $password): bool
     }
 
     if (akh_customer_storage_is_database()) {
-        $st = akh_db()->prepare('SELECT password_hash FROM users WHERE role = ? AND username = ? LIMIT 1');
+        $st = akh_db()->prepare('SELECT id, password_hash FROM users WHERE role = ? AND username = ? LIMIT 1');
         $st->execute(['customer', $key]);
         $row = $st->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -308,6 +368,8 @@ function akh_customer_login(string $username, string $password): bool
         }
         session_regenerate_id(true);
         $_SESSION['akh_customer'] = $key;
+        $_SESSION['akh_customer_id'] = (int) ($row['id'] ?? 0);
+        unset($_SESSION['akh_customer_phone'], $_SESSION['akh_customer_name']);
 
         return true;
     }
@@ -324,6 +386,7 @@ function akh_customer_login(string $username, string $password): bool
 
     session_regenerate_id(true);
     $_SESSION['akh_customer'] = $key;
+    unset($_SESSION['akh_customer_phone'], $_SESSION['akh_customer_name'], $_SESSION['akh_customer_id']);
 
     return true;
 }
