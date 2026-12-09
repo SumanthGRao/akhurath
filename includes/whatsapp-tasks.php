@@ -2154,6 +2154,24 @@ function akh_wa_verify_client_phone_and_task_code(string $phone, string $taskCod
     return null;
 }
 
+function akh_wa_links_pdo(): ?PDO
+{
+    if (function_exists('akh_notify_db_is_available') && akh_notify_db_is_available()) {
+        $pdo = akh_notify_db();
+        if ($pdo instanceof PDO) {
+            return $pdo;
+        }
+    }
+    if (function_exists('akh_db_is_pdo') && akh_db_is_pdo()) {
+        $main = akh_db();
+        if ($main instanceof PDO) {
+            return $main;
+        }
+    }
+
+    return null;
+}
+
 function akh_wa_extract_url_from_payload(?string $payload): string
 {
     $raw = trim((string) $payload);
@@ -2173,9 +2191,9 @@ function akh_wa_extract_url_from_payload(?string $payload): string
             if (!is_array($cur)) {
                 continue;
             }
-            foreach (['preview_link', 'preview_url', 'final_link', 'final_url', 'link', 'url', 'drive_link', 'file_url', 'video_url'] as $k) {
+            foreach (['preview_link', 'preview_url', 'final_link', 'final_url', 'link', 'url', 'drive_link', 'file_url', 'video_url', 'media_url'] as $k) {
                 if (isset($cur[$k]) && is_string($cur[$k])) {
-                    $candidate = trim($cur[$k]);
+                    $candidate = trim(str_replace('\\/', '/', $cur[$k]));
                     if (preg_match('#^https?://#i', $candidate) === 1) {
                         return rtrim($candidate, '.,);');
                     }
@@ -2192,14 +2210,18 @@ function akh_wa_extract_url_from_payload(?string $payload): string
             foreach ($cur as $v) {
                 if (is_array($v)) {
                     $queue[] = $v;
-                } elseif (is_string($v) && preg_match('#https?://[^\s"\'<>]+#i', $v, $m) === 1) {
-                    return rtrim($m[0], '.,);');
+                } elseif (is_string($v)) {
+                    $vNorm = str_replace('\\/', '/', $v);
+                    if (preg_match('#https?://[^\s"\'<>]+#i', $vNorm, $m) === 1) {
+                        return rtrim($m[0], '.,);');
+                    }
                 }
             }
         }
     }
 
-    if (preg_match('#https?://[^\s"\'<>]+#i', $raw, $m) === 1) {
+    $unescaped = str_replace('\\/', '/', $raw);
+    if (preg_match('#https?://[^\s"\'<>\\\\]+#i', $unescaped, $m) === 1) {
         return rtrim($m[0], '.,);');
     }
 
@@ -2210,17 +2232,14 @@ function akh_wa_extract_url_from_payload(?string $payload): string
  * Fetch preview links from whatsapp_preview_messages keyed by canonical task_code.
  *
  * @param list<string> $taskCodes
+ * @param array<string, string> $extraKeysToCanonical e.g. numeric whatsapp_tasks.id => canonical task_code
  * @return array<string, list<array{url: string, label: string, created_at: string}>>
  */
-function akh_wa_preview_links_for_task_codes(array $taskCodes): array
+function akh_wa_preview_links_for_task_codes(array $taskCodes, array $extraKeysToCanonical = []): array
 {
     require_once __DIR__ . '/tasks.php';
 
-    if (!function_exists('akh_db') || !akh_db_is_pdo()) {
-        return [];
-    }
-
-    $pdo = akh_db();
+    $pdo = akh_wa_links_pdo();
     if (!$pdo instanceof PDO) {
         return [];
     }
@@ -2247,6 +2266,13 @@ function akh_wa_preview_links_for_task_codes(array $taskCodes): array
             }
         }
     }
+    foreach ($extraKeysToCanonical as $k => $canonical) {
+        $key = strtoupper(trim((string) $k));
+        $normCanon = akh_task_normalize_id((string) $canonical);
+        if ($key !== '' && $normCanon !== '') {
+            $variantToCanonical[$key] = $normCanon;
+        }
+    }
 
     if ($variantToCanonical === []) {
         return [];
@@ -2264,9 +2290,7 @@ function akh_wa_preview_links_for_task_codes(array $taskCodes): array
     $placeholders = implode(', ', array_fill(0, count($variants), '?'));
     $params = $variants;
     $where = "UPPER(TRIM(COALESCE(task_code, ''))) IN ({$placeholders})";
-    $select = 'id, task_code, payload, created_at';
     if ($hasTaskId) {
-        $select = 'id, task_code, task_id, payload, created_at';
         $where = "({$where} OR UPPER(TRIM(COALESCE(task_id, ''))) IN ({$placeholders}))";
         foreach ($variants as $v) {
             $params[] = $v;
@@ -2276,7 +2300,7 @@ function akh_wa_preview_links_for_task_codes(array $taskCodes): array
     $out = [];
     $seenUrls = [];
     try {
-        $sql = "SELECT {$select} FROM whatsapp_preview_messages WHERE {$where} ORDER BY id DESC";
+        $sql = "SELECT * FROM whatsapp_preview_messages WHERE {$where} ORDER BY id DESC";
         $st = $pdo->prepare($sql);
         $st->execute($params);
         while ($row = $st->fetch(PDO::FETCH_ASSOC)) {
@@ -2294,7 +2318,29 @@ function akh_wa_preview_links_for_task_codes(array $taskCodes): array
             if ($canonical === '') {
                 continue;
             }
-            $url = akh_wa_extract_url_from_payload((string) ($row['payload'] ?? ''));
+
+            $url = '';
+            foreach (['preview_link', 'preview_url', 'link', 'url', 'drive_link', 'file_url', 'video_url', 'media_url', 'payload', 'message', 'body', 'text'] as $colName) {
+                if (!isset($row[$colName]) || !is_string($row[$colName])) {
+                    continue;
+                }
+                $url = akh_wa_extract_url_from_payload($row[$colName]);
+                if ($url !== '') {
+                    break;
+                }
+            }
+            if ($url === '') {
+                foreach (['drive_file_id', 'file_id'] as $colName) {
+                    $fid = trim((string) ($row[$colName] ?? ''));
+                    if ($fid !== '') {
+                        $url = 'https://drive.google.com/file/d/' . rawurlencode($fid) . '/view';
+                        break;
+                    }
+                }
+            }
+            if ($url === '' && trim((string) ($row['folder_id'] ?? '')) !== '') {
+                $url = 'https://drive.google.com/drive/folders/' . rawurlencode(trim((string) $row['folder_id']));
+            }
             if ($url === '') {
                 continue;
             }
@@ -2325,11 +2371,7 @@ function akh_wa_final_links_for_task_codes(array $taskCodes): array
 {
     require_once __DIR__ . '/tasks.php';
 
-    if (!function_exists('akh_db') || !akh_db_is_pdo()) {
-        return [];
-    }
-
-    $pdo = akh_db();
+    $pdo = akh_wa_links_pdo();
     if (!$pdo instanceof PDO) {
         return [];
     }
@@ -2431,14 +2473,19 @@ function akh_wa_attach_task_links(array $rows): array
     }
 
     $codes = [];
+    $extraKeys = [];
     foreach ($rows as $row) {
         $c = trim((string) ($row['task_code'] ?? ''));
         if ($c !== '') {
             $codes[] = $c;
+            $pk = (int) ($row['id'] ?? 0);
+            if ($pk > 0) {
+                $extraKeys[(string) $pk] = $c;
+            }
         }
     }
 
-    $previewsByCode = akh_wa_preview_links_for_task_codes($codes);
+    $previewsByCode = akh_wa_preview_links_for_task_codes($codes, $extraKeys);
     $finalsByCode = akh_wa_final_links_for_task_codes($codes);
 
     foreach ($rows as $i => $row) {
