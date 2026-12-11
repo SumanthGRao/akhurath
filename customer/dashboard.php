@@ -671,8 +671,8 @@ require_once AKH_ROOT . '/includes/header.php';
       <section class="portal-section" aria-labelledby="new-task-heading">
         <h2 id="new-task-heading" class="portal-section__title">New task</h2>
         <div id="new-task-launch" class="portal-new-task__launch"<?php echo $showNewTaskForm ? ' hidden' : ''; ?>>
-          <p class="portal-muted" style="margin-top:0">When you’re ready, open the form to enter your brief and footage options.</p>
-          <button type="button" class="btn btn--primary btn--sm portal-new-task__reveal-btn" id="new-task-reveal-btn" aria-expanded="<?php echo $showNewTaskForm ? 'true' : 'false'; ?>" aria-controls="new-task-form-wrap">Create new task</button>
+          <p class="portal-muted" style="margin-top:0">When you’re ready, message us on WhatsApp to share your brief and footage options.</p>
+          <a class="btn btn--primary btn--sm portal-new-task__reveal-btn" href="https://wa.me/918618418907" target="_blank" rel="noopener noreferrer">Create new task</a>
         </div>
         <div id="new-task-form-wrap" class="portal-new-task__form"<?php echo $showNewTaskForm ? '' : ' hidden'; ?> role="region" aria-labelledby="new-task-form-title" tabindex="-1">
           <h3 id="new-task-form-title" class="portal-section__sub" style="margin:0 0 0.75rem;font-size:1.05rem;font-weight:600">Task details</h3>
